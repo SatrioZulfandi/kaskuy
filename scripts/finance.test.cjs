@@ -170,6 +170,126 @@ test('ledger: failed wallet write rolls back newly inserted transaction', async 
   assert.equal(await f.balance(), 100000);
 });
 
+test('scanned transaction reopens with corrected items and debits the confirmed total', async (t) => {
+  const f = await fixture(t);
+  const scans = f.load('src/db/repositories/scanResultRepo.ts');
+  const { parseReceipt } = f.load('src/lib/parseReceipt.ts');
+  const rawText = 'INDOMARET\nSUSU UHT 2 7.500 15.000\nTOTAL 14.500';
+  const original = parseReceipt(rawText);
+  const scan = await scans.createScanResult({
+    image_uri: 'file:///receipt.jpg',
+    raw_ocr_text: rawText,
+    reconstructed_lines: '[]',
+    parsed_data: JSON.stringify(original),
+    confidence: original.confidence,
+    needs_confirmation: 1,
+    ocr_duration_ms: 30,
+  });
+  assert.deepEqual(await scans.getReceiptItemsByScanId(scan.id), original.items);
+
+  const items = [{ name: 'Susu UHT', qty: 2, price: 7500, total: 15000, needsConfirmation: false }];
+  const entry = f.entry({ amount: 14500, scan_result_id: scan.id });
+  const confirmed = { merchant: 'Indomaret', items };
+  const saved = await scans.saveScannedTransaction(entry, original, confirmed);
+  const reopened = await f.transactions.getTransactionById(saved.id);
+  assert.equal(reopened.amount, 14500);
+  assert.equal(await f.balance(), 85500);
+  assert.deepEqual(await scans.getReceiptItemsByScanId(reopened.scan_result_id), items);
+  assert.deepEqual(JSON.parse((await scans.getScanResultById(scan.id)).parsed_data), original);
+  const corrections = f.load('src/db/repositories/ocrCorrectionRepo.ts');
+  assert.deepEqual((await corrections.getCorrectionsByScanResult(scan.id)).map((row) => row.field), ['items']);
+  await assert.rejects(scans.saveScannedTransaction(entry, original, confirmed), /sudah disimpan/);
+  assert.equal(await f.count(), 1);
+  assert.equal(await f.balance(), 85500);
+});
+
+test('choosing a product name suggestion saves the selection and keeps the original OCR record', async (t) => {
+  const f = await fixture(t);
+  const scans = f.load('src/db/repositories/scanResultRepo.ts');
+  const { parseReceipt } = f.load('src/lib/parseReceipt.ts');
+  const rawText = 'ALFAMIDI\nKOS 1 10.000 10.000\nTOTAL 10.000';
+  const original = parseReceipt(rawText);
+  const scan = await scans.createScanResult({
+    image_uri: 'file:///receipt.jpg',
+    raw_ocr_text: rawText,
+    reconstructed_lines: '[]',
+    parsed_data: JSON.stringify(original),
+    confidence: original.confidence,
+    needs_confirmation: 1,
+    ocr_duration_ms: 30,
+  });
+  assert.deepEqual(await scans.getReceiptItemsByScanId(scan.id), original.items);
+
+  const selected = { ...original.items[0], name: 'Kis', nameSuggestions: undefined };
+  const saved = await scans.saveScannedTransaction(f.entry({ scan_result_id: scan.id }), original, {
+    merchant: 'Alfamidi',
+    items: [selected],
+  });
+  assert.deepEqual(await scans.getReceiptItemsByScanId(saved.scan_result_id), [
+    { name: 'Kis', qty: 1, price: 10000, total: 10000, needsConfirmation: false },
+  ]);
+  assert.equal((await scans.getScanResultById(scan.id)).raw_ocr_text, rawText);
+});
+
+test('a failed receipt correction restores the scan, transaction and balance before a retry', async (t) => {
+  const f = await fixture(t);
+  const scans = f.load('src/db/repositories/scanResultRepo.ts');
+  const original = { merchant: 'Alfamart', total: 10000, items: [] };
+  const scan = await scans.createScanResult({
+    image_uri: 'file:///receipt.jpg',
+    raw_ocr_text: '',
+    reconstructed_lines: '[]',
+    parsed_data: JSON.stringify(original),
+    confidence: 'medium',
+    needs_confirmation: 1,
+    ocr_duration_ms: 30,
+  });
+  const entry = f.entry({ scan_result_id: scan.id });
+  const items = [{ name: 'Roti', qty: 1, price: 10000, total: 10000, needsConfirmation: false }];
+  const confirmed = { merchant: 'Alfamart', items };
+  f.nativeDb.exec('CREATE TRIGGER fail_scan_correction BEFORE UPDATE OF corrected_data ON scan_results ' +
+    "BEGIN SELECT RAISE(ABORT, 'simulated scan write failure'); END;");
+
+  await assert.rejects(scans.saveScannedTransaction(entry, original, confirmed), /simulated scan write failure/);
+  assert.equal(await f.count(), 0);
+  assert.equal(await f.balance(), 100000);
+  assert.equal((await scans.getScanResultById(scan.id)).corrected_data, null);
+  const corrections = f.load('src/db/repositories/ocrCorrectionRepo.ts');
+  assert.deepEqual(await corrections.getCorrectionsByScanResult(scan.id), []);
+
+  f.nativeDb.exec('DROP TRIGGER fail_scan_correction');
+  await scans.saveScannedTransaction(entry, original, confirmed);
+  assert.deepEqual(await scans.getReceiptItemsByScanId(scan.id), items);
+  assert.equal(await f.balance(), 90000);
+});
+
+test('legacy receipt items use saved OCR coordinates and respect an explicitly cleared list', async (t) => {
+  const f = await fixture(t);
+  const scans = f.load('src/db/repositories/scanResultRepo.ts');
+  const parsedData = JSON.stringify({ merchant: 'Indomaret', total: 18000 });
+  const legacy = await scans.createScanResult({
+    image_uri: 'file:///old-receipt.jpg',
+    raw_ocr_text: 'ROTI TAWAR\nTOTAL 18.000\n2 9.000 18.000',
+    reconstructed_lines: JSON.stringify([{ lines: [
+      { text: 'ROTI TAWAR', boundingBox: { x: 10, y: 10, width: 75, height: 10 } },
+      { text: '2 9.000 18.000', boundingBox: { x: 110, y: 10, width: 80, height: 10 } },
+      { text: 'TOTAL 18.000', boundingBox: { x: 10, y: 30, width: 160, height: 10 } },
+    ] }]),
+    parsed_data: parsedData,
+    confidence: 'medium',
+    needs_confirmation: 1,
+    ocr_duration_ms: 40,
+  });
+  await f.db.runAsync('UPDATE scan_results SET corrected_data = ? WHERE id = ?', [parsedData, legacy.id]);
+  assert.deepEqual(await scans.getReceiptItemsByScanId(legacy.id), [
+    { name: 'ROTI TAWAR', qty: 2, price: 9000, total: 18000, needsConfirmation: true },
+  ]);
+  assert.equal((await scans.getScanResultById(legacy.id)).parsed_data, parsedData);
+
+  await f.db.runAsync('UPDATE scan_results SET corrected_data = ? WHERE id = ?', ['{"items":[]}', legacy.id]);
+  assert.deepEqual(await scans.getReceiptItemsByScanId(legacy.id), []);
+});
+
 test('ledger: failed transaction update restores the original transaction and balance', async (t) => {
   const f = await fixture(t);
   const transaction = await f.transactions.createTransaction(f.entry());

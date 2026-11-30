@@ -1,4 +1,5 @@
 // src/db/repositories/merchantDictRepo.ts
+import type { SQLiteDatabase } from 'expo-sqlite';
 import { getDatabase } from '../database';
 import type { MerchantDictionaryEntry } from '../../types';
 
@@ -22,9 +23,10 @@ export async function findExactMerchantMatch(raw: string): Promise<string | null
 // Adaptive learning: when user corrects merchant name, record it into dictionary
 export async function learnMerchantCorrection(
   rawText: string,
-  normalizedName: string
+  normalizedName: string,
+  connection?: SQLiteDatabase
 ): Promise<void> {
-  const db = await getDatabase();
+  const db = connection ?? await getDatabase();
   const clean = rawText.toUpperCase().replace(/[^A-Z0-9]/g, '');
   if (!clean || clean.length < 3) return;
 

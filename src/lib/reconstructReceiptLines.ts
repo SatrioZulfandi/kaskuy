@@ -7,7 +7,7 @@ type OcrNode = {
   elements?: unknown;
 };
 
-type Fragment = { text: string; box: Box; words: Box[]; angle: number | null };
+type Fragment = { text: string; box: Box; words: Box[]; angle: number | null; span: number };
 type ProjectedFragment = { text: string; y: number; height: number; left: number; right: number };
 type Row = { y: number; fragments: ProjectedFragment[] };
 
@@ -46,11 +46,23 @@ function median(values: number[]): number {
   return values.length % 2 === 0 ? (values[mid - 1] + values[mid]) / 2 : values[mid];
 }
 
-function angleBetween(a: Box, b: Box): number | null {
+function weightedMedian(samples: { value: number; weight: number }[]): number {
+  samples.sort((a, b) => a.value - b.value);
+  const half = samples.reduce((sum, { weight }) => sum + weight, 0) / 2;
+  let cumulative = 0;
+  for (const sample of samples) {
+    cumulative += sample.weight;
+    if (cumulative >= half) return sample.value;
+  }
+  return samples[samples.length - 1]?.value ?? 0;
+}
+
+function angleBetween(a: Box, b: Box): { angle: number; span: number } | null {
   const dx = centerX(b) - centerX(a);
   const dy = centerY(b) - centerY(a);
   const characterSize = Math.max(Math.min(a.width, a.height), Math.min(b.width, b.height));
-  return Math.hypot(dx, dy) >= 1.5 * characterSize ? Math.atan2(dy, dx) : null;
+  const span = Math.hypot(dx, dy);
+  return span >= 1.5 * characterSize ? { angle: Math.atan2(dy, dx), span } : null;
 }
 
 function collectFragment(line: OcrNode): Fragment | null {
@@ -74,8 +86,8 @@ function collectFragment(line: OcrNode): Fragment | null {
   if (!box) return null;
   const first = words[0];
   const last = words[words.length - 1];
-  const angle = words.length >= 2 ? angleBetween(first, last) : null;
-  return { text, box, words, angle };
+  const measured = words.length >= 2 ? angleBetween(first, last) : null;
+  return { text, box, words, angle: measured?.angle ?? null, span: measured?.span ?? 0 };
 }
 
 function normalizedAngle(angle: number): number {
@@ -83,11 +95,14 @@ function normalizedAngle(angle: number): number {
 }
 
 function dominantAngle(fragments: Fragment[]): number {
-  const samples = fragments.flatMap(({ angle }) => angle === null ? [] : [angle]);
-  const votes: number[][] = [[], [], [], []];
-  for (const angle of samples) {
+  const votes: { value: number; weight: number }[][] = [[], [], [], []];
+  for (const { angle, span } of fragments) {
+    if (angle === null) continue;
     const direction = Math.round(angle / QUARTER_TURN);
-    votes[(direction + 4) % 4].push(normalizedAngle(angle - direction * QUARTER_TURN));
+    votes[(direction + 4) % 4].push({
+      value: normalizedAngle(angle - direction * QUARTER_TURN),
+      weight: span,
+    });
   }
 
   let direction = 0;
@@ -102,7 +117,7 @@ function dominantAngle(fragments: Fragment[]): number {
       direction = 0;
     }
   }
-  return votes[direction].length ? normalizedAngle(direction * QUARTER_TURN + median(votes[direction])) : 0;
+  return votes[direction].length ? normalizedAngle(direction * QUARTER_TURN + weightedMedian(votes[direction])) : 0;
 }
 
 function project(fragment: Fragment, angle: number): ProjectedFragment {

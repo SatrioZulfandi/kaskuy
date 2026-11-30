@@ -2,6 +2,10 @@
 // Parser v1: mengubah teks hasil OCR struk menjadi data transaksi.
 // Murni TypeScript (tanpa library native), jadi bisa diuji tanpa HP.
 
+import { RECEIPT_PRODUCT_NAMES } from "../constants/receiptProductNames.js";
+import { RECEIPT_CATALOG_PRODUCT_NAMES, RECEIPT_PRODUCT_ALIASES } from "../constants/receiptProductCatalog.js";
+import type { ReceiptItem } from "../types";
+
 export type Confidence = "high" | "medium" | "low";
 
 export type ParsedReceipt = {
@@ -10,6 +14,7 @@ export type ParsedReceipt = {
   total: number | null;
   tunai: number | null;
   kembali: number | null;
+  items: ReceiptItem[];
   // true jika tunai - kembali == total, false jika tidak cocok, null jika tidak bisa dicek
   arithmeticOk: boolean | null;
   confidence: Confidence;
@@ -24,6 +29,12 @@ const KNOWN_MERCHANTS: Record<string, string> = {
   ALFAMART: "Alfamart",
   ALFAMIDI: "Alfamidi",
   ALFARIA: "Alfamart", // PT Sumber Alfaria Trijaya = Alfamart
+};
+
+const CORRECTION_MERCHANTS: Record<string, string> = {
+  ...KNOWN_MERCHANTS,
+  MIDIUTAMA: "Alfamidi", // PT Midi Utama Indonesia Tbk = Alfamidi
+  INDOMARCO: "Indomaret", // PT Indomarco Prismatama = Indomaret
 };
 
 // Baris yang berisi angka non-uang (NPWP, telepon, dll) dilewati saat mencari nominal.
@@ -90,16 +101,29 @@ function findMerchant(lines: string[], corrections: boolean): string | null {
 
   if (!corrections) return null;
 
-  // 2) pencocokan mirip (toleran 1-2 salah huruf) per kata
+  const extraKeys = Object.keys(CORRECTION_MERCHANTS).filter((k) => !(k in KNOWN_MERCHANTS));
+  for (const line of lines) {
+    const compact = lettersOnly(line);
+    for (const k of extraKeys) {
+      if (compact.includes(k)) return CORRECTION_MERCHANTS[k];
+    }
+  }
+
+  // 2) pencocokan mirip (toleran 1-2 salah huruf) per kata dan pasangan kata berurutan
+  const allKeys = Object.keys(CORRECTION_MERCHANTS);
   let best: { name: string; dist: number } | null = null;
   for (const line of lines) {
-    for (const w of line.toUpperCase().split(/[^A-Z]+/)) {
-      if (w.length < 5) continue;
-      for (const k of keys) {
+    const words = line.toUpperCase().split(/[^A-Z]+/).filter(Boolean);
+    const candidates = [
+      ...words.filter((w) => w.length >= 5),
+      ...words.slice(0, -1).map((w, i) => w + words[i + 1]).filter((p) => p.length >= 7 && p.length <= 12),
+    ];
+    for (const w of candidates) {
+      for (const k of allKeys) {
         const d = levenshtein(w, k);
         const limit = k.length <= 8 ? 1 : 2;
         if (d <= limit && (best === null || d < best.dist)) {
-          best = { name: KNOWN_MERCHANTS[k], dist: d };
+          best = { name: CORRECTION_MERCHANTS[k], dist: d };
         }
       }
     }
@@ -109,14 +133,40 @@ function findMerchant(lines: string[], corrections: boolean): string | null {
 
 function findMerchantInFooter(lines: string[]): string | null {
   const matches = new Set<string>();
-  for (const line of lines) {
-    const text = line.toUpperCase().normalize("NFKD").replace(/[\u0300-\u036F]/g, "");
-    if (/\bAPLIKASI\s+ALFAGIFT\b/.test(text)) matches.add("Alfamart");
+  const normalized = lines.map((line) =>
+    line.toUpperCase().normalize("NFKD").replace(/[\u0300-\u036F]/g, ""),
+  );
+  const hasAlfaPos = normalized.some((text) =>
+    /\bB[O0CE]N\b.*\bKASIR\b/.test(text) || /\b1500\s*959\b/.test(text),
+  );
+  const hasIndomaretPos = normalized.some((text) =>
+    /\d{1,2}\s*:\s*\d{2}\s*\/\s*\d+\.\d+/.test(text),
+  );
+  const hasHargaJual = normalized.some((text) =>
+    /\bHARGA\s*J[A-Z0-9]{2,4}\b/.test(text),
+  );
+
+  for (const text of normalized) {
+    if (/\bAPLIKASI\s+ALFAGIFT\b/.test(text) || /ALFACARE.{0,2}SAT\b/.test(text) ||
+        /\bA-\s*(?:ME[MN]BER|P[O0][I1]N)\b/.test(text) || /\b336[\s.,]*238[\s.,]*9\b/.test(text) ||
+        (hasAlfaPos && (/\b0817\s*111\s*234\b/.test(text) || /\bKP\s+BR(?:[DO0]|ANDING)\b/.test(text)))) {
+      matches.add("Alfamart");
+    }
+    if (/ALFACARE.{0,2}MU\b/.test(text) || /\bALFAONL\s*INE\b/.test(text) ||
+        /\b672[\s.,]*927[\s.,]*7\b/.test(text) || /\bS[B8H]\s+MIDI\s+REG\b/.test(text)) {
+      matches.add("Alfamidi");
+    }
     const url = text.replace(/[^A-Z0-9]/g, "").match(/^KONTAK[A-Z0-9]*?([A-Z]{9})C[O0]ID$/);
     const shop = text.match(/\bKLIK\s*([A-Z]{8,10})\b/);
     if ((url && levenshtein(url[1], "INDOMARET") <= 1) ||
-        (shop && levenshtein(shop[1], "INDOMARET") <= 1)) matches.add("Indomaret");
+        (shop && levenshtein(shop[1], "INDOMARET") <= 1) ||
+        /\bGRATIS\s+ONGKIR\s+1\s*JAM\b/.test(text) ||
+        /\b1500\s*280\b/.test(text) ||
+        /\b3[\s.,]*37[\s.,]*994[\s.,]*[68][\s.,-]*092\b/.test(text)) {
+      matches.add("Indomaret");
+    }
   }
+  if (hasIndomaretPos && hasHargaJual) matches.add("Indomaret");
   return matches.size === 1 ? (matches.values().next().value ?? null) : null;
 }
 
@@ -153,13 +203,56 @@ function findDate(lines: string[]): string | null {
 function findTransactionDate(lines: string[]): string | null {
   const dateWithSeparators = /(?:^|[^\d])(\d{1,2})\s*[.,\-/]\s*(\d{1,2})\s*[.,\-/]\s*(20\d{2}|\d{2})(?!\d)/g;
   // OCR kadang menghilangkan pemisah tanggal. Bentuk ini harus mengawali baris transaksi yang memuat jam.
-  const dateWithoutSeparators = /^(?:(tgl|tanggal|date)\s*[.:,]?\s*)?(\d{1,2})\s+(\d{1,2})\s+(20\d{2}|\d{2})(?:\s*-\s*|\s+)(?=(?:[01]?\d|2[0-3])\s*:\s*[0-5]\d\b)/i;
+  const dateWithoutSeparators = /^(?:(tgl|tsl|gl|tanggal|date)\s*[.:,]?\s*)?(\d{1,2})\s+(\d{1,2})\s+(20\d{2}|\d{2})(?:\s*-\s*|\s+)(?=(?:[01]?\d|2[0-3])\s*:\s*[0-5]\d\b)/i;
+  const bonDates = new Map<string, { day: string; month: string }>();
+  const trxDates = new Map<string, { year: number; month: string; day: string; time: string }>();
+  for (const line of lines) {
+    const bon = line.match(/\bB[o0ce]n\s+[A-Z0-9]{2,5}\s*-\s*[A-Z0-9]{2,4}\s*-\s*-?\s*(\d{2})(\d{2})[A-Z0-9]{3,5}\b/i);
+    if (bon) {
+      const d = Number(bon[1]);
+      const m = Number(bon[2]);
+      if (d >= 1 && d <= 31 && m >= 1 && m <= 12) bonDates.set(`${bon[1]}-${bon[2]}`, { day: bon[1], month: bon[2] });
+    }
+    const trx = line.match(/\bTRXID\s*[:;.]?\s*[A-Z0-9]{4}(2\d)(\d{2})(\d{2})([01]\d|2[0-3])([0-5]\d)[0-5]\d/i);
+    if (trx) {
+      const year = 2000 + Number(trx[1]);
+      const m = Number(trx[2]);
+      const d = Number(trx[3]);
+      if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+        trxDates.set(`${year}-${trx[2]}-${trx[3]}`, { year, month: trx[2], day: trx[3], time: `${trx[4]}:${trx[5]}` });
+      }
+    }
+  }
+  const uniqueBon = bonDates.size === 1 ? (bonDates.values().next().value ?? null) : null;
+  const uniqueTrx = trxDates.size === 1 ? (trxDates.values().next().value ?? null) : null;
+
   const labeled = new Set<string>();
   const timed = new Set<string>();
-  const addDate = (dayText: string, monthText: string, yearText: string, hasLabel: boolean) => {
-    const day = Number(dayText);
-    const month = Number(monthText);
+  const addDate = (
+    dayText: string,
+    monthText: string,
+    yearText: string,
+    hasLabel: boolean,
+    timeText: string | null = null,
+  ) => {
     const year = Number(yearText) + (yearText.length === 2 ? 2000 : 0);
+    let resolvedDay = dayText;
+    let resolvedMonth = monthText;
+    if (dayText.length === 1 || monthText.length === 1) {
+      if (uniqueBon &&
+          (dayText.length === 2 ? dayText === uniqueBon.day : uniqueBon.day.includes(dayText)) &&
+          (monthText.length === 2 ? monthText === uniqueBon.month : uniqueBon.month.includes(monthText))) {
+        resolvedDay = uniqueBon.day;
+        resolvedMonth = uniqueBon.month;
+      } else if (uniqueTrx && uniqueTrx.year === year && (timeText === null || timeText === uniqueTrx.time) &&
+          (dayText.length === 2 ? dayText === uniqueTrx.day : uniqueTrx.day.includes(dayText)) &&
+          (monthText.length === 2 ? monthText === uniqueTrx.month : uniqueTrx.month.includes(monthText))) {
+        resolvedDay = uniqueTrx.day;
+        resolvedMonth = uniqueTrx.month;
+      }
+    }
+    const day = Number(resolvedDay);
+    const month = Number(resolvedMonth);
     if (year < 2015 || year > 2099 || month < 1 || month > 12 || day < 1 || day > 31) return;
     const date = new Date(Date.UTC(year, month - 1, day));
     if (date.getUTCMonth() !== month - 1) return;
@@ -175,9 +268,11 @@ function findTransactionDate(lines: string[]): string | null {
     for (const match of line.matchAll(dateWithSeparators)) {
       const head = line.slice(0, match.index + 1);
       const tail = line.slice(match.index + match[0].length);
-      const hasLabel = /\b(?:tgl|tanggal|date)\s*[.:,]?\s*$/i.test(head);
-      if (!hasLabel && !/^\s*[- ]?\s*\d{1,2}\s*:\s*\d{2}\b/.test(tail)) continue;
-      addDate(match[1], match[2], match[3], hasLabel);
+      const hasLabel = /\b(?:tgl|tsl|gl|tanggal|date)\s*[.:,]?\s*$/i.test(head);
+      const timeMatch = tail.match(/^\s*[- ]?\s*(\d{1,2})\s*:\s*(\d{2})\b/);
+      if (!hasLabel && !timeMatch) continue;
+      const normTime = timeMatch ? `${pad(Number(timeMatch[1]))}:${timeMatch[2]}` : null;
+      addDate(match[1], match[2], match[3], hasLabel, normTime);
     }
   }
   const candidates = labeled.size ? labeled : timed;
@@ -291,7 +386,7 @@ function readAmount(token: string): number | null {
 function readAmountLine(line: string, layout = false): AmountLine {
   // Pada baris berkoordinat, pertahankan kelompok digit yang tidak lengkap sebagai satu token.
   const joined = layout
-    ? line.replace(/(\d)\s*([.,])\s*(?=[0-9OoeEIlSsBZC)\]]{1,3}(?:[.,]|\s|$))/g, "$1$2")
+    ? line.replace(/(\d)\s*([.,])\s*(?=[0-9OoeEIlSsBZC)\]!]{1,3}(?:[.,]|\s|$))/g, "$1$2")
     : line.replace(/([0-9OoeEIlSsBZ])\s*([.,])\s*(?=[0-9OoeEIlSsBZ]{3}(?:[.,]|\b))/g, "$1$2");
   const tokens = joined
     .split(/[\s:=]+/)
@@ -303,7 +398,7 @@ function readAmountLine(line: string, layout = false): AmountLine {
   const last = tokens.at(-1) ?? "";
   // Sebagian kasir mencetak kode kelas pajak berupa satu huruf sesudah nominal.
   const lastToken = firstNumber > 0 && /^[A-Z]$/.test(last) ? (tokens.at(-2) ?? "") : last;
-  const token = layout && /\d[.,][0-9C)\]]+$/i.test(lastToken) ? lastToken.replace(/[C)\]]/g, "0") : lastToken;
+  const token = layout && /\d[.,][0-9C)\]!]+$/i.test(lastToken) ? lastToken.replace(/[C)\]!]/g, "0") : lastToken;
   const ambiguousGroup = layout && /^\d{1,3}[.,]00$/.test(token);
   const amount = ambiguousGroup ? null : readAmount(token);
   const isItemCount = label?.role === "itemsTotal" && /^\d{1,3}$/.test(lastToken) && !/\brp\.?\s*/i.test(line);
@@ -442,8 +537,133 @@ function supportsAmount(token: string, amount: number): boolean {
   return expected.length === digits.length + 3 - finalGroupLength && expected.startsWith(digits);
 }
 
+const POST_PAYMENT_FOOTER =
+  /^(?:tgl|tsl|gl)[.,:\s]+\d{1,2}\s*[.,\-/]\s*\d{1,2}\s*[.,\-/]|(?:\bV\s*[.,]\s*20\d{2}\s*[.,]\s*\d)|\b(?:A-POIN|POTENSI\s+(?:POIN|CASHBACK)|POIN\s+ANDA|LAYANAN\s+KONSUMEN|KRITIK\s*[&2£E]?\s*SARAN)\b/i;
+
+function trimPostPaymentLines(lines: string[]): string[] {
+  let seenSummary = false;
+  const out: string[] = [];
+  for (const line of lines) {
+    if (SKIP_LINE.test(line)) continue;
+    if (seenSummary && POST_PAYMENT_FOOTER.test(line)) break;
+    const row = readAmountLine(line, true);
+    if (row.label !== null) seenSummary = true;
+    out.push(line);
+  }
+  return out;
+}
+
+type LayoutItemSummary = {
+  itemsSum: number;
+  discountSum: number;
+  netAmount: number;
+  corruptedZeroOffsets: Map<number, number>;
+};
+
+function recordZeroDefect(defects: Map<number, number>, actual: number, expected: number): void {
+  const a = String(actual);
+  const b = String(expected);
+  if (a.length !== b.length) return;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i] && b[i] === "0") {
+      const offset = a.length - 1 - i;
+      defects.set(offset, (defects.get(offset) ?? 0) + 1);
+    }
+  }
+}
+
+function zeroDigitAt(amount: number, offsetFromRight: number): number {
+  const chars = String(amount).split("");
+  const idx = chars.length - 1 - offsetFromRight;
+  if (idx <= 0 || idx >= chars.length) return amount;
+  chars[idx] = "0";
+  return Number(chars.join(""));
+}
+
+function joinItemAmountGroups(line: string): string {
+  return line.replace(/(^|[\s:=([+-])(\d{1,3})\s*([.,])\s*(?=[0-9OoeEIlSsBZC)\]!]{1,3}(?:[.,]|\s|\)|$))/g, "$1$2$3");
+}
+
+function summarizeLayoutItems(lines: string[], rows: AmountLine[]): LayoutItemSummary | null {
+  const firstSummaryIdx = rows.findIndex((row) => row.label !== null);
+  if (firstSummaryIdx <= 0) return null;
+
+  const items: { qty: number; amount: number }[] = [];
+  const corruptedZeroOffsets = new Map<number, number>();
+  let discountSum = 0;
+
+  for (let i = 0; i < firstSummaryIdx; i++) {
+    const joined = joinItemAmountGroups(lines[i]);
+
+    const alfaDisc = joined.match(/^(?:disc|diskon|potongan|dis|isc)[.,:\s]+-\s*([0-9OoeEIlSsBZC)\][.,]+)$/i);
+    const indoDisc = joined.match(/:\s*\(\s*([0-9OoeEIlSsBZC)\][.,]+)\s*\)$/);
+    const discToken = (alfaDisc?.[1] ?? indoDisc?.[1])?.replace(/[C)\]!]/g, "0");
+    if (discToken) {
+      const discVal = readAmount(discToken);
+      if (discVal !== null && discVal > 0) discountSum += discVal;
+      continue;
+    }
+
+    const tokens = joined.split(/\s+/).filter(Boolean);
+    if (tokens.length < 4) continue;
+    const qtyTok = tokens.at(-3) ?? "";
+    const unitTok = (tokens.at(-2) ?? "").replace(/[C)\]!]/g, "0");
+    const lineTok = (tokens.at(-1) ?? "").replace(/[C)\]!]/g, "0");
+    if (!/^[1-9]\d?$/.test(qtyTok)) continue;
+    const qty = Number(qtyTok);
+    const unit = readAmount(unitTok);
+    const rawLine = readAmount(lineTok);
+    if (unit === null || unit < 50 || rawLine === null || rawLine < 50) continue;
+    const expectedLine = qty * unit;
+    const exact = rawLine === expectedLine;
+    const oneDigitOff = !exact && String(rawLine).length === String(expectedLine).length &&
+      levenshtein(String(rawLine), String(expectedLine)) === 1;
+    if (!exact && !oneDigitOff) continue;
+    if (oneDigitOff) recordZeroDefect(corruptedZeroOffsets, rawLine, expectedLine);
+    items.push({ qty, amount: expectedLine });
+  }
+
+  if (items.length === 0) return null;
+
+  const itemsSum = items.reduce((sum, item) => sum + item.amount, 0);
+  const itemsRowIdx = rows.findIndex((row) => row.label?.role === "itemsTotal");
+  if (itemsRowIdx >= 0) {
+    const countMatch = lines[itemsRowIdx].match(/\b(?:total|otal|tal)\s+ite[mn]\s+(\d{1,2})\b/i);
+    const totalQty = items.reduce((sum, item) => sum + item.qty, 0);
+    if (countMatch) {
+      const expectedCount = Number(countMatch[1]);
+      if (expectedCount !== items.length && expectedCount !== totalQty) return null;
+    }
+    const itemsToken = rows[itemsRowIdx].token.replace(/!$/, "0");
+    const itemsInline = rows[itemsRowIdx].inline ?? readAmount(itemsToken);
+    if (itemsInline !== null) {
+      if (itemsInline !== itemsSum) {
+        if (String(itemsInline).length !== String(itemsSum).length ||
+            levenshtein(String(itemsInline), String(itemsSum)) > 1) return null;
+        recordZeroDefect(corruptedZeroOffsets, itemsInline, itemsSum);
+      }
+    } else if (itemsToken && !supportsAmount(itemsToken, itemsSum)) {
+      return null;
+    }
+  }
+
+  const discRowIdx = rows.findIndex((row) => row.label?.role === "discount");
+  if (discRowIdx >= 0 && rows[discRowIdx].inline !== null) {
+    const printedDisc = rows[discRowIdx].inline!;
+    if (printedDisc !== discountSum) {
+      if (discountSum === 0 || String(printedDisc).length !== String(discountSum).length ||
+          levenshtein(String(printedDisc), String(discountSum)) > 1) return null;
+      recordZeroDefect(corruptedZeroOffsets, printedDisc, discountSum);
+    }
+  }
+
+  const netAmount = itemsSum - discountSum;
+  return netAmount > 0 ? { itemsSum, discountSum, netAmount, corruptedZeroOffsets } : null;
+}
+
 function amountsFromLayout(lines: string[], original: ReturnType<typeof correctedAmounts>) {
-  const rows = lines.filter((line) => !SKIP_LINE.test(line)).map((line) => readAmountLine(line, true));
+  const paymentLines = trimPostPaymentLines(lines);
+  const rows = paymentLines.map((line) => readAmountLine(line, true));
   const hasLabel = (role: AmountRole) => rows.some((row) => row.label?.role === role);
   const uniqueInline = (role: AmountRole) => {
     const values = new Set(rows.flatMap((row) => row.label?.role === role && row.inline !== null ? [row.inline] : []));
@@ -464,31 +684,99 @@ function amountsFromLayout(lines: string[], original: ReturnType<typeof correcte
   const hasChange = hasLabel("kembali");
   const noncash = hasElectronic ? electronic : 0;
   const directlyReadTotal = uniqueInline("total");
-  const itemTotal = uniqueInline("itemsTotal");
+  const rawItemTotal = uniqueInline("itemsTotal");
   const saleAmount = uniqueInline("subtotal");
   const discount = uniqueInline("discount");
+  const itemSummary = summarizeLayoutItems(paymentLines, rows);
+  const itemTotal = rawItemTotal ?? (discount === null && itemSummary !== null && itemSummary.discountSum === 0 &&
+    matchesPrinted("itemsTotal", itemSummary.itemsSum) ? itemSummary.itemsSum : null);
+  const itemTotalWasClipped = rawItemTotal === null && itemTotal !== null;
   const netAmount = itemTotal !== null && discount !== null && discount > 0 && discount < itemTotal ? itemTotal - discount : null;
   const leadingDigitMissing = directlyReadTotal !== null && netAmount !== null &&
     String(netAmount).length === String(directlyReadTotal).length + 1 && String(netAmount).endsWith(String(directlyReadTotal));
+
+  const cashReconcilesDirect = !hasElectronic && directlyReadTotal !== null && tunai !== null && kembali !== null &&
+    tunai - kembali - allocatedChange === directlyReadTotal;
+  const subtotalIdx = rows.findIndex((row) => row.label?.role === "subtotal");
+  const totalRowIdx = rows.findIndex((row) => row.label?.role === "total");
+  const noPostSubtotalAdjustment = subtotalIdx >= 0 && totalRowIdx === subtotalIdx + 1;
+  const singleDigitCorroboratedTotal = !cashReconcilesDirect && directlyReadTotal !== null
+    ? [
+        itemSummary?.netAmount ?? null,
+        noPostSubtotalAdjustment && itemSummary?.netAmount === saleAmount ? saleAmount : null,
+      ].find((candidate): candidate is number =>
+        candidate !== null && candidate !== directlyReadTotal &&
+        String(candidate).length === String(directlyReadTotal).length &&
+        levenshtein(String(candidate), String(directlyReadTotal)) === 1) ?? null
+    : null;
+  if (singleDigitCorroboratedTotal !== null && directlyReadTotal !== null && itemSummary) {
+    recordZeroDefect(itemSummary.corruptedZeroOffsets, directlyReadTotal, singleDigitCorroboratedTotal);
+  }
+
   const corroboratedTotal = saleAmount !== null && matchesPrinted("total", saleAmount) ? saleAmount : null;
-  const statedTotal = leadingDigitMissing ? netAmount : directlyReadTotal ?? corroboratedTotal;
+  const statedTotal = leadingDigitMissing
+    ? netAmount
+    : singleDigitCorroboratedTotal ?? directlyReadTotal ?? corroboratedTotal;
   const totalHint = statedTotal ?? itemTotal;
-  let inferred = directlyReadTotal !== statedTotal;
+  let inferred = directlyReadTotal !== statedTotal || itemTotal !== rawItemTotal;
+
+  // Repair systematic vertical-column zero defects first, then single-digit OCR error on change or cash.
+  if (!hasElectronic && statedTotal !== null && tunai !== null && kembali !== null &&
+      tunai - kembali - allocatedChange !== statedTotal) {
+    let repairedColumn = false;
+    if (itemSummary) {
+      for (const [offset, count] of itemSummary.corruptedZeroOffsets) {
+        if (count < 2 || offset > 1) continue;
+        const fixedCash = zeroDigitAt(tunai, offset);
+        const fixedChange = zeroDigitAt(kembali, offset);
+        if (fixedCash - fixedChange - allocatedChange === statedTotal) {
+          tunai = fixedCash;
+          kembali = fixedChange;
+          inferred = true;
+          repairedColumn = true;
+          break;
+        }
+      }
+    }
+    if (!repairedColumn) {
+      const expectedChange = tunai - statedTotal - allocatedChange;
+      const expectedCash = statedTotal + kembali + allocatedChange;
+      if (singleDigitCorroboratedTotal !== null && expectedChange >= 0 &&
+          String(kembali).length === String(expectedChange).length &&
+          levenshtein(String(kembali), String(expectedChange)) === 1) {
+        kembali = expectedChange;
+        inferred = true;
+      } else if ((corroboratedTotal !== null || singleDigitCorroboratedTotal !== null) &&
+          String(tunai).length === String(expectedCash).length &&
+          levenshtein(String(tunai), String(expectedCash)) === 1) {
+        tunai = expectedCash;
+        inferred = true;
+      }
+    }
+  }
 
   // If two amounts have independent labels, use the equation to confirm one damaged or detached value.
-  if (tunai === null && hasCash && totalHint !== null && kembali !== null && noncash !== null) {
+  if (tunai === null && hasCash && totalHint !== null && !itemTotalWasClipped && kembali !== null && noncash !== null) {
     const cash = totalHint + kembali + allocatedChange - noncash;
     if (cash > 0 && matchesPrinted("tunai", cash)) {
       tunai = cash;
       inferred = true;
     }
   }
-  if (tunai !== null && kembali !== null && corroboratedTotal !== null && !hasElectronic) {
-    const cash = corroboratedTotal + kembali + allocatedChange;
-    // The printed sale and total must agree before correcting a single differing cash digit.
-    if (String(tunai).length === String(cash).length && levenshtein(String(tunai), String(cash)) === 1) {
-      tunai = cash;
-      inferred = true;
+  if (tunai === null && !hasCash && !hasElectronic && hasChange && totalHint !== null) {
+    const summaryIdx = totalRowIdx >= 0 ? totalRowIdx : rows.findIndex((row) => row.label?.role === "itemsTotal");
+    const changeIdx = rows.findIndex((row) => row.label?.role === "kembali");
+    const middleCash = summaryIdx >= 0 && changeIdx === summaryIdx + 2 ? rows[summaryIdx + 1]?.standalone ?? null : null;
+    const changeUnattached = changeIdx >= 0 && !rows[changeIdx].token && !rows[changeIdx + 1]?.isolated;
+    if (middleCash !== null && middleCash >= totalHint) {
+      if (kembali !== null && middleCash - kembali - allocatedChange === totalHint) {
+        tunai = middleCash;
+        inferred = true;
+      } else if (kembali === null && changeUnattached && middleCash - allocatedChange === totalHint) {
+        tunai = middleCash;
+        kembali = 0;
+        inferred = true;
+      }
     }
   }
   if (tunai === null && kembali === null && hasCash && hasChange && totalHint !== null && noncash !== null) {
@@ -545,6 +833,210 @@ function amountsFromLayout(lines: string[], original: ReturnType<typeof correcte
 
 function cleanLine(line: string): string {
   return line.replace(/[\u25A1\uFFFD]/g, " ").replace(/\s+/g, " ").trim();
+}
+
+const NON_ITEM_LINE = /^(?:(?:NP[WV]P|JL|JLN|JALAN|ALAMAT|GEDUNG|RUKO|KEC|KEL|KOTA|KAB|PT|TEL|TANGGAL|KASIR|CASHIER|STRUK|BON|TRXID|NO|NOTA|JUMLAH|DPP|PPN|PB1|PAJAK|DISKON|DISC|ISC|SC\.|POTONGAN|PROMO|HEMAT|POIN|SALDO|TERIMA KASIH|GRATIS ONGKIR|LAYANAN KONSUMEN)(?=\s|[.:=]|$)|\d{2}[./-]\d{2}[./-]\d)/i;
+const CLIPPED_ITEM_SUMMARY = /^(?:[a-z]?tal|t[o0]tal)\s+(?:[i1l]te[mn]|d[i1l]sc|diskon|belan\s*ja)\b/i;
+const ITEM_AMOUNT_TOKEN = /^(?:rp\.?)?(?=[\dOoeEIlSsBZC)\]!.,-]*\d)[\dOoeEIlSsBZC)\]!]+(?:[.,][\dOoeEIlSsBZC)\]!]+)*(?:[.,]-)?$/i;
+
+function readItemAmount(token = "") {
+  if (!ITEM_AMOUNT_TOKEN.test(token)) return null;
+  const digits = token.replace(/^rp\.?/i, "").replace(/[C)\]!]/g, "0");
+  // A short group may be a clipped thousands group, e.g. 25,50 for 25,500.
+  const value = /^\d{1,3}[.,]\d{1,2}$/.test(normalizeToken(digits)) ? null : readAmount(digits);
+  return {
+    value,
+    formatted: /^rp/i.test(token) || /[.,]/.test(digits),
+    uncertain: value === null || /[^\d.,-]/.test(token.replace(/^rp\.?/i, "")),
+  };
+}
+
+function readItemQuantity(token = ""): number | null {
+  return /^\d{1,3}(?:[.,]\d{1,3})?$/.test(token) ? Number(token.replace(",", ".")) || null : null;
+}
+
+function readItemRow(line: string): ReceiptItem | null {
+  const joined = joinItemAmountGroups(line)
+    .replace(/\bRp\.?\s+(?=\d)/gi, "Rp")
+    .replace(/(\d) [A-Z]$/, "$1");
+
+  const rate = joined.match(/^(?:(.*?) )?(\d{1,3}(?:[.,]\d{1,3})?)(\s*[x×@]\s*)(\S+)(?:\s+(?:=\s*)?(\S+))?$/i);
+  const unit = readItemAmount(rate?.[4]);
+  const rateTotal = readItemAmount(rate?.[5]);
+  // Compact X can be part of a product label, e.g. 4X15.
+  const multiplication = rate && unit && (
+    rate[3].toLowerCase() !== "x" || unit.formatted ||
+    (unit.value !== null && Math.round(Number(rate[2].replace(",", ".")) * unit.value) === rateTotal?.value)
+  ) ? rate : null;
+  const tokens = joined.split(" ");
+  const name = multiplication ? (multiplication[1] ?? "") : tokens.slice(0, -3).join(" ");
+  const qty = readItemQuantity(multiplication ? multiplication[2] : tokens.at(-3));
+  const price = multiplication ? unit : readItemAmount(tokens.at(-2));
+  const total = multiplication ? rateTotal : readItemAmount(tokens.at(-1));
+  if (qty !== null && price && (total || (multiplication && !multiplication[5]))) {
+    const expected = price.value === null ? null : Math.round(qty * price.value);
+    const subtotal = total ? total.value : Number.isSafeInteger(expected) ? expected : null;
+    return {
+      name,
+      qty,
+      price: price.value,
+      total: subtotal,
+      needsConfirmation: price.uncertain || (total?.uncertain ?? false) || subtotal === null || expected !== subtotal,
+    };
+  }
+
+  // A single printed amount is the line subtotal. Leave quantity and unit price unset.
+  const single = readItemAmount(tokens.at(-1));
+  if (!single?.formatted || tokens.length < 2) return null;
+  const previous = readItemAmount(tokens.at(-2));
+  if (tokens.length >= 3 && single.value !== null && single.value >= 100 && previous?.value === single.value) {
+    return { name: tokens.slice(0, -2).join(" "), qty: null, price: previous.value, total: single.value, needsConfirmation: true };
+  }
+  return { name: tokens.slice(0, -1).join(" "), qty: null, price: null, total: single.value, needsConfirmation: single.uncertain };
+}
+
+function hasConsistentItemAmounts({ qty, price, total }: ReceiptItem): boolean {
+  return qty !== null && price !== null && total !== null && Math.round(qty * price) === total;
+}
+
+function extractItemsFromLines(lines: string[], merchant: string | null, rawOrder = false): ReceiptItem[] {
+  const items: ReceiptItem[] = [];
+  const merchantKey = lettersOnly(merchant ?? "");
+  const isItemName = (name: string) =>
+    /\p{L}{2}/u.test(name) && lettersOnly(name) !== merchantKey && !SKIP_LINE.test(name) && !NON_ITEM_LINE.test(name);
+  let afterSummary = false;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (CLIPPED_ITEM_SUMMARY.test(line) || readAmountLine(line, true).label) {
+      if (!rawOrder) break;
+      afterSummary = true;
+      continue;
+    }
+    if (!isItemName(line)) continue;
+
+    let item = readItemRow(line);
+    if (item?.qty == null) {
+      // OCR may put the product label and its three numeric columns on separate lines.
+      for (let count = 1; count <= 3; count++) {
+        const following = lines[i + count];
+        if (!following || !/^\d/.test(following) || readAmountLine(following, true).label) break;
+        const numbers = readItemRow(lines.slice(i + 1, i + count + 1).join(" "));
+        if (numbers?.name === "" && hasConsistentItemAmounts(numbers)) {
+          item = { ...numbers, name: line };
+          i += count;
+          break;
+        }
+      }
+    }
+    // Without coordinates, blocks can arrive out of order. Past a summary label,
+    // accept only fully corroborated rows to avoid mistaking footer prices for items.
+    if (item && isItemName(item.name) && (!afterSummary || hasConsistentItemAmounts(item))) {
+      items.push(item);
+    }
+  }
+  return items;
+}
+
+function productNameKey(name: string): string {
+  return name.normalize("NFKD").toUpperCase().replace(/[^\p{L}\p{N}]/gu, "");
+}
+
+function productNameDigits(key: string): string {
+  return key.match(/\d{2,}/g)?.join(",") ?? "";
+}
+
+function catalogProductKey(name: string): string {
+  // Preserve decimal separators so 1.5L and 15L cannot share a catalog key.
+  const parts = name.normalize("NFKD").toUpperCase().match(/\p{L}|\p{N}+(?:[.,]\p{N}+)?/gu);
+  return parts?.join("").replaceAll(",", ".") ?? "";
+}
+
+const catalogNameByKey = new Map(RECEIPT_CATALOG_PRODUCT_NAMES.map((name) => [catalogProductKey(name), name]));
+const catalogNamesByPackage = new Map<string, { label: string; name: string }[]>();
+const CATALOG_PACKAGE_SUFFIX = /(?:\d+(?:\.\d+)?X)?\d+(?:\.\d+)?(?:KG|ML|G|L)$/;
+for (const [key, name] of catalogNameByKey) {
+  const size = key.match(CATALOG_PACKAGE_SUFFIX)?.[0];
+  if (!size) continue;
+  const entries = catalogNamesByPackage.get(size) ?? [];
+  entries.push({ label: key.slice(0, -size.length), name });
+  catalogNamesByPackage.set(size, entries);
+}
+for (const [alias, name] of Object.entries(RECEIPT_PRODUCT_ALIASES)) {
+  catalogNameByKey.set(catalogProductKey(alias), name);
+}
+
+const productNamesByLength = new Map<number, { name: string; key: string; digits: string }[]>();
+const exactProductNameKeys = new Set<string>();
+let maxProductNameLength = 0;
+for (const name of RECEIPT_PRODUCT_NAMES) {
+  const key = productNameKey(name);
+  const group = productNamesByLength.get(key.length) ?? [];
+  group.push({ name, key, digits: productNameDigits(key) });
+  productNamesByLength.set(key.length, group);
+  exactProductNameKeys.add(key);
+  maxProductNameLength = Math.max(maxProductNameLength, key.length);
+}
+
+function correctProductName(item: ReceiptItem): ReceiptItem {
+  const fullKey = catalogProductKey(item.name);
+  const exactName = catalogNameByKey.get(fullKey);
+  if (exactName !== undefined) return { ...item, name: exactName };
+
+  const size = fullKey.match(CATALOG_PACKAGE_SUFFIX)?.[0];
+  if (size) {
+    const label = fullKey.slice(0, -size.length);
+    const candidates = (catalogNamesByPackage.get(size) ?? []).filter((reference) =>
+      Math.abs(label.length - reference.label.length) <= 1 && levenshtein(label, reference.label) === 1
+    );
+    if (candidates.length === 1) {
+      const candidate = candidates[0];
+      if (label[0] === candidate.label[0] && label.at(-1) === candidate.label.at(-1)) {
+        return { ...item, name: candidate.name };
+      }
+    }
+    if (candidates.length) return { ...item, nameSuggestions: candidates.map(({ name }) => name) };
+  }
+
+  let closestDistance = 2;
+  const matches = new Map<string, boolean>();
+  let key = "";
+  for (const word of item.name.matchAll(/[\p{L}\p{N}][\p{L}\p{N}\p{M}]*/gu)) {
+    key += productNameKey(word[0]);
+    if (exactProductNameKeys.has(key)) return item;
+    if (key.length < 3) continue;
+    if (key.length > maxProductNameLength + 2) break;
+
+    const suffix = item.name.slice(word.index + word[0].length);
+    const digits = productNameDigits(key);
+    const lowerLength = Math.max(3, key.length - closestDistance);
+    const upperLength = key.length + closestDistance;
+    for (let length = lowerLength; length <= upperLength; length++) {
+      for (const reference of productNamesByLength.get(length) ?? []) {
+        if (digits !== reference.digits) continue;
+        const shortest = Math.min(length, key.length);
+        const limit = shortest <= 8 ? 1 : 2;
+        const sameStart = reference.key[0] === key[0];
+        const sameEnd = reference.key.at(-1) === key.at(-1);
+        if (!sameStart && !sameEnd) continue;
+        const distance = levenshtein(reference.key, key);
+        if (distance > limit || distance > closestDistance) continue;
+        if (distance < closestDistance) {
+          matches.clear();
+          closestDistance = distance;
+        }
+        // A one-letter insertion such as AUA → AQUA is strong even on a short name.
+        // Short substitutions and marginal matches need a person's confirmation.
+        const canApply = distance === 1 && sameStart && sameEnd && (shortest > 4 || key.length !== length);
+        const correctedName = reference.name + suffix;
+        const name = catalogNameByKey.get(catalogProductKey(correctedName)) ?? correctedName;
+        matches.set(name, canApply || matches.get(name) === true);
+      }
+    }
+  }
+
+  const suggestions = [...matches.keys()];
+  if (suggestions.length === 1 && matches.get(suggestions[0])) return { ...item, name: suggestions[0] };
+  return suggestions.length ? { ...item, nameSuggestions: suggestions } : item;
 }
 
 // ---------- fungsi utama ----------
@@ -606,12 +1098,16 @@ export function parseReceipt(
   if (merchant === null) notes.push("Merchant tidak dikenali.");
   if (date === null) notes.push("Tanggal tidak ditemukan.");
 
+  const layoutItems = extractItemsFromLines(layout, merchant);
+  const items = corrections && !layoutItems.length ? extractItemsFromLines(lines, merchant, true) : layoutItems;
+
   return {
     merchant,
     date,
     total,
     tunai,
     kembali,
+    items: items.map(correctProductName),
     arithmeticOk,
     confidence,
     needsConfirmation: confidence !== "high" || date === null,

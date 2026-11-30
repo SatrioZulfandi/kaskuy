@@ -1,14 +1,16 @@
 // src/db/repositories/ocrCorrectionRepo.ts
+import type { SQLiteDatabase } from 'expo-sqlite';
 import { getDatabase } from '../database';
 import type { OcrCorrection } from '../../types';
 
 export async function recordCorrection(
   scanResultId: number,
-  field: 'merchant' | 'total' | 'tunai' | 'kembali' | 'items' | 'date',
+  field: OcrCorrection['field'],
   originalValue: string | null,
-  correctedValue: string
+  correctedValue: string,
+  connection?: SQLiteDatabase
 ): Promise<void> {
-  const db = await getDatabase();
+  const db = connection ?? await getDatabase();
   await db.runAsync(
     `INSERT INTO ocr_corrections (scan_result_id, field, original_value, corrected_value)
      VALUES (?, ?, ?, ?)`,

@@ -78,13 +78,22 @@ export type BudgetWithProgress = Budget & {
 
 export type Confidence = 'high' | 'medium' | 'low';
 
+export type ReceiptItem = {
+  name: string;
+  nameSuggestions?: string[];
+  qty: number | null;
+  price: number | null;
+  total: number | null;
+  needsConfirmation: boolean;
+};
+
 export type ParsedReceiptData = {
   merchant: string | null;
   date: string | null;
   total: number | null;
   tunai: number | null;
   kembali: number | null;
-  items?: { name: string; qty: number; price: number; total: number }[];
+  items?: ReceiptItem[];
   notes?: string[];
 };
 

@@ -21,6 +21,7 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { ReceiptCamera } from '../../components/scan/ReceiptCamera';
+import { ReceiptItemsEditor } from '../../components/scan/ReceiptItemsEditor';
 import { Button } from '../../components/ui/Button';
 import { DatePickerField } from '../../components/ui/DatePickerField';
 import { Icon } from '../../components/ui/Icon';
@@ -29,10 +30,7 @@ import { Radius, Spacing, Typography, type ThemeColors } from '../../constants/t
 import { useAppPreferences } from '../../contexts/AppPreferences';
 import { getDefaultBook } from '../../db/repositories/bookRepo';
 import { getCategories } from '../../db/repositories/categoryRepo';
-import { learnMerchantCorrection } from '../../db/repositories/merchantDictRepo';
-import { recordCorrection } from '../../db/repositories/ocrCorrectionRepo';
-import { createScanResult, markScanResultCorrected } from '../../db/repositories/scanResultRepo';
-import { createTransaction } from '../../db/repositories/transactionRepo';
+import { createScanResult, saveScannedTransaction } from '../../db/repositories/scanResultRepo';
 import { getWallets } from '../../db/repositories/walletRepo';
 import { useTheme, useThemedStyles } from '../../hooks/use-theme';
 import { useTopInset } from '../../hooks/useTopInset';
@@ -41,7 +39,7 @@ import { getTodayDateString, isValidDateString } from '../../lib/date';
 import { Haptics } from '../../lib/haptics';
 import { type ParsedReceipt, parseReceipt } from '../../lib/parseReceipt';
 import { readReceiptOcr } from '../../lib/receiptOcr';
-import type { Category, Wallet } from '../../types';
+import type { Category, ReceiptItem, Wallet } from '../../types';
 
 const ocr: any = (OcrModule as any).recognizeText
   ? OcrModule
@@ -73,6 +71,8 @@ export default function ScanScreen() {
   // Form states for confirmation
   const [merchant, setMerchant] = useState('');
   const [total, setTotal] = useState('');
+  const [receiptItems, setReceiptItems] = useState<ReceiptItem[]>([]);
+  const [editingItemIndex, setEditingItemIndex] = useState<number | null>(null);
   const [date, setDate] = useState(getTodayDateString);
   const [wallets, setWallets] = useState<Wallet[]>([]);
   const [selectedWalletId, setSelectedWalletId] = useState<number | null>(null);
@@ -111,6 +111,8 @@ export default function ScanScreen() {
   const processImage = useCallback(async (uri: string) => {
     setParsed(null);
     setScanResultId(null);
+    setReceiptItems([]);
+    setEditingItemIndex(null);
     setShowPreview(false);
     setDidTrySave(false);
     setSaveError(null);
@@ -131,6 +133,7 @@ export default function ScanScreen() {
       // Populate form
       setMerchant(parsedData.merchant || '');
       setTotal(parsedData.total ? String(parsedData.total) : '');
+      setReceiptItems(parsedData.items);
       if (parsedData.date) setDate(parsedData.date);
       setNote(parsedData.merchant ? `Belanja di ${parsedData.merchant}` : 'Scan Struk');
 
@@ -250,6 +253,7 @@ export default function ScanScreen() {
 
   const handleSaveTransaction = async () => {
     if (!screenFocused.current || saveBusy.current || optionsStatus !== 'ready') return;
+    if (!parsed || scanResultId === null || editingItemIndex !== null) return;
     setDidTrySave(true);
     setSaveError(null);
     Keyboard.dismiss();
@@ -266,38 +270,7 @@ export default function ScanScreen() {
       const book = await getDefaultBook();
       if (!book) throw new Error('Buku keuangan tidak ditemukan.');
 
-      // Check if user corrected the parsed data (for adaptive learning & research tracking)
-      if (parsed && scanResultId) {
-        let corrected = false;
-        if (parsed.merchant !== merchant) {
-          await recordCorrection(scanResultId, 'merchant', parsed.merchant, merchant);
-          // Adaptive Dictionary Learning: learn this correction for future scans!
-          if (merchant.trim()) {
-            await learnMerchantCorrection(parsed.merchant || merchant, merchant);
-          }
-          corrected = true;
-        }
-
-        if (parsed.total !== numTotal) {
-          await recordCorrection(
-            scanResultId,
-            'total',
-            parsed.total ? String(parsed.total) : null,
-            String(numTotal)
-          );
-          corrected = true;
-        }
-
-        if (corrected) {
-          await markScanResultCorrected(
-            scanResultId,
-            JSON.stringify({ merchant, total: numTotal, date, note })
-          );
-        }
-      }
-
-      // Create transaction
-      await createTransaction({
+      await saveScannedTransaction({
         book_id: book.id,
         wallet_id: wallet.id,
         category_id: category.id,
@@ -306,7 +279,7 @@ export default function ScanScreen() {
         note: note.trim() || `Struk ${merchant || 'Belanja'}`,
         date,
         scan_result_id: scanResultId,
-      });
+      }, parsed, { merchant, items: receiptItems });
 
       saved = true;
       if (!screenFocused.current) return;
@@ -441,6 +414,15 @@ export default function ScanScreen() {
                   <Text style={styles.fieldHint}>Isi total sesuai foto struk.</Text>
                 )}
               </View>
+
+              <ReceiptItemsEditor
+                items={receiptItems}
+                receiptTotal={numTotal}
+                editingIndex={editingItemIndex}
+                disabled={isSaving}
+                onEdit={setEditingItemIndex}
+                onChange={setReceiptItems}
+              />
 
               <View
                 style={styles.inputGroup}
@@ -577,7 +559,7 @@ export default function ScanScreen() {
               <Button
                 title="Simpan Transaksi"
                 onPress={handleSaveTransaction}
-                disabled={optionsStatus !== 'ready'}
+                disabled={optionsStatus !== 'ready' || scanResultId === null || editingItemIndex !== null}
                 loading={isSaving}
                 style={styles.saveButton}
               />

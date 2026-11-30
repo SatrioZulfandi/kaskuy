@@ -185,3 +185,181 @@ test('an independent item total and discount can restore a missing leading digit
   assert.equal(corrected.total, 21500);
   assert.equal(corrected.needsConfirmation, true);
 });
+
+test('promotional voucher footers after receipt timestamp do not block clipped cash reconciliation', async () => {
+  const { parseReceipt } = await import('../src/lib/parseReceipt.ts');
+  const reconstructedLines = [
+    'otal Belan ja 18.900',
+    'unai 20.000',
+    'enbalian 1.100',
+    'gl. 04-11-2024 20:07:32 V.2024.9.0',
+    'A-POIN ANDA 7593',
+    'Voucher Rp 4.000',
+  ];
+  const corrected = parseReceipt('ALFAMART', { reconstructedLines });
+  assert.deepEqual([corrected.total, corrected.tunai, corrected.kembali], [18900, 20000, 1100]);
+  assert.equal(corrected.needsConfirmation, true);
+});
+
+test('item-level arithmetic repairs right-column digit defects without chaining two clipped fields', async () => {
+  const { parseReceipt } = await import('../src/lib/parseReceipt.ts');
+  const singleDefect = [
+    'RAJA BRS 5KG 1 69,5)0 69,503',
+    'SQ CSH 58G 1 18,100 18,10)',
+    'Disc. -8,100',
+    'Total Item 2 87, 60!',
+    'Total Disc. 8, 103',
+    'Total Belanja 79,503',
+    'Tunai 100,00)',
+    '(enbal ian 20,503',
+  ];
+  const fixedSingle = parseReceipt('ALFAMART', { reconstructedLines: singleDefect });
+  assert.deepEqual([fixedSingle.total, fixedSingle.tunai, fixedSingle.kembali], [79500, 100000, 20500]);
+  assert.equal(fixedSingle.needsConfirmation, true);
+
+  const doubleClipped = [
+    'ITEM A 2 3,200 6,400',
+    'ITEM B 1 200 200',
+    'Total Item 2 6,60',
+    'Tunai 10, 00',
+    'Kembalian 3,401',
+  ];
+  const refusedDouble = parseReceipt('ALFAMART', { reconstructedLines: doubleClipped });
+  assert.equal(refusedDouble.total, null);
+  assert.equal(refusedDouble.tunai, null);
+});
+
+test('receipt items preserve the product name and printed unit and line prices before the summary', async () => {
+  const { parseReceipt } = await import('../src/lib/parseReceipt.ts');
+  const reconstructedLines = [
+    'ALFAMART',
+    'JL. MELATI 12.345',
+    'SUSU UHT 2 7,500 15, 000 A',
+    'ROTI TAWAR 4X15',
+    '1 12.000',
+    '12.000',
+    'SC. 1.000',
+    'PPN 2.000',
+    'btal lten 3 27,000',
+    'otal Disc. 1.000',
+    'TOTAL BELANJA 26.000',
+    'PROMO KEMASAN 4.500',
+  ];
+  const result = parseReceipt('ALFAMART\nTOTAL BELANJA 26.000', { reconstructedLines });
+
+  assert.equal(result.total, 26000);
+  assert.deepEqual(result.items, [
+    { name: 'SUSU UHT', qty: 2, price: 7500, total: 15000, needsConfirmation: false },
+    { name: 'ROTI TAWAR 4X15', qty: 1, price: 12000, total: 12000, needsConfirmation: false },
+  ]);
+});
+
+test('receipt items flag clipped and inconsistent amounts and allow a subtotal-only line', async () => {
+  const { parseReceipt } = await import('../src/lib/parseReceipt.ts');
+  const result = parseReceipt([
+    'ALFAMIDI',
+    'SUSU UHT 2 7.500 15,OO',
+    'TEH BOTOL 2 3.000 5.000',
+    'ROTI TAWAR Rp 12.000',
+    'TOTAL BELANJA 32.000',
+  ].join('\n'));
+
+  assert.deepEqual(result.items, [
+    { name: 'SUSU UHT', qty: 2, price: 7500, total: null, needsConfirmation: true },
+    { name: 'TEH BOTOL', qty: 2, price: 3000, total: 5000, needsConfirmation: true },
+    { name: 'ROTI TAWAR', qty: null, price: null, total: 12000, needsConfirmation: false },
+  ]);
+});
+
+test('receipt items can recover corroborated rows in out-of-order raw OCR text', async () => {
+  const { parseReceipt } = await import('../src/lib/parseReceipt.ts');
+  const text = [
+    'INDOMARET',
+    'TOTAL BELANJA 8.000',
+    'MINUMAN JERUK',
+    '2',
+    '4.000',
+    '8.000',
+    'SALDO POIN 2.000',
+  ].join('\n');
+  assert.deepEqual(parseReceipt(text).items, [
+    { name: 'MINUMAN JERUK', qty: 2, price: 4000, total: 8000, needsConfirmation: false },
+  ]);
+  assert.deepEqual(parseReceipt(text, { corrections: false }).items, []);
+});
+
+test('the product dictionary corrects AUA in raw and reconstructed receipt rows', async () => {
+  const { parseReceipt } = await import('../src/lib/parseReceipt.ts');
+  const lines = ['INDOMARET', 'AUA 600ML 2 3.500 7.000', 'TOTAL 7.000'];
+  for (const result of [
+    parseReceipt(lines.join('\n')),
+    parseReceipt('INDOMARET\nTOTAL 7.000', { reconstructedLines: lines }),
+  ]) {
+    assert.deepEqual(result.items, [
+      { name: 'Aqua 600ml', qty: 2, price: 3500, total: 7000, needsConfirmation: false },
+    ]);
+    assert.equal(result.total, 7000);
+  }
+});
+
+test('product correction handles multiple words and preserves well-read and unknown names', async () => {
+  const { parseReceipt } = await import('../src/lib/parseReceipt.ts');
+  const result = parseReceipt([
+    'ALFAMART',
+    'AQUA 1500ML 1 7.000 7.000',
+    'P0CARI SWEAT 500ML 1 8.000 8.000',
+    'ROTI TAWR 1 12.000 12.000',
+    'XQJZP 1 3.000 3.000',
+    'TOTAL 30.000',
+  ].join('\n'));
+  assert.deepEqual(result.items.map(({ name, nameSuggestions }) => [name, nameSuggestions]), [
+    ['AQUA 1500ML', undefined],
+    ['Pocari Sweat 500ml', undefined],
+    ['Roti Tawar', undefined],
+    ['XQJZP', undefined],
+  ]);
+});
+
+test('equally close product names remain suggestions without overwriting the OCR name', async () => {
+  const { parseReceipt } = await import('../src/lib/parseReceipt.ts');
+  const { items } = parseReceipt('ALFAMIDI\nKOS 1 5.000 5.000\nTOTAL 5.000');
+  assert.equal(items.length, 1);
+  assert.equal(items[0].name, 'KOS');
+  assert.deepEqual(new Set(items[0].nameSuggestions), new Set(['Kis', 'SOS']));
+});
+
+test('catalog names and verified receipt aliases are matched before generic product prefixes', async () => {
+  const { parseReceipt } = await import('../src/lib/parseReceipt.ts');
+  const cases = [
+    ['AQUA AIR MNRL 600 ML', 'Aqua 600ml'],
+    ['ABC KECAP MANIS 620ML', 'ABC Kecap Manis 620ml'],
+    ['ABC KECAP MNIS 620ML', 'ABC Kecap Manis 620ml'],
+    ['BERAS MAKNUSS 5KG', 'Beras Maknyuss 5kg'],
+    ['POCARI SWEAT 500 ML', 'Pocari Sweat 500ml'],
+    ['SUNCO MYK 2L', 'Sunco Minyak Goreng 2L'],
+    ['YOU C ORG 500ML', 'You C1000 Orange Water 500ml'],
+    ['MY ROTI SUSU58G', 'My Roti Susu 58g'],
+    ['NSCF CRML 220ML.', 'Nescafé Caramel Macchiato 220ml'],
+    ['INDOMIE RDG 91G', 'Indomie Mi Goreng Rendang 91g'],
+    ['ULTRA CKT 250ML', 'Ultra Milk Cokelat 250ml'],
+    ['ROSE TEPUNG BERAS500', 'Rose Brand Tepung Beras 500g'],
+    ['INDOMLK KR.BNANA 180', 'Indomilk Seoul Banana 180ml'],
+    ['FIESTA SSG RTG KRN60', 'Fiesta Ready to Go Sosis Spicy Korean 60g'],
+    ['FIESTA BKSO AY BBQ60', 'Fiesta Ready to Go Bakso BBQ 60g'],
+    ['MIZONE ACTIVE 500ML', 'Mizone Active 500ml'],
+  ];
+  for (const [printed, expected] of cases) {
+    const result = parseReceipt('INDOMARET\n' + printed + ' 1 7.000 7.000\nTOTAL 7.000');
+    assert.equal(result.items[0]?.name, expected);
+    assert.equal(result.items[0]?.price, 7000);
+  }
+});
+
+test('catalog matching respects a missing, different or multipack size', async () => {
+  const { parseReceipt } = await import('../src/lib/parseReceipt.ts');
+  const names = ['AQUA', 'AUA', 'AQUA AIR MNRL 1500ML', 'AQUA 6 X 600ML', 'MILO 1,5KG', 'POCARI SWEAT 900ML'];
+  for (const name of names) {
+    const { items } = parseReceipt('INDOMARET\n' + name + ' 1 5.000 5.000\nTOTAL 5.000');
+    assert.equal(items[0]?.name, name === 'AUA' ? 'AQUA' : name);
+  }
+});

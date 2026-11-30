@@ -82,3 +82,34 @@ test('keeps an upright receipt when multiword side text runs vertically', async 
 
   assert.deepEqual(reconstructReceiptLines(result), ['TOTAL 37.000', 'TUNAI 50.000', 'KEMBALI 13.000']);
 });
+
+test('weights dominant skew angle by word span so wide tilted lines outweigh short flat stubs', async () => {
+  const { reconstructReceiptLines } = await import(modulePath);
+  const result = {
+    blocks: [
+      {
+        lines: [
+          { text: 'ALFAMART CABANG CONTOH', elements: [at('ALFAMART', 100, 120, 120, 50), at('CONTOH', 550, 55, 110, 50)] },
+          { text: 'BON 0101-101-1911ABCD KASIR : ANI', elements: [at('BON', 30, 260, 50, 50), at('ANI', 680, 170, 55, 50)] },
+          { text: 'otal Itei', elements: [at('otal', 20, 420, 65, 48), at('Itei', 105, 419, 60, 48)] },
+          { text: 'erbal ian', elements: [at('erbal', 15, 540, 80, 48), at('ian', 110, 539, 45, 48)] },
+        ],
+      },
+      {
+        lines: [
+          at('2', 270, 418, 18, 42),
+          at('14,90', 620, 345, 110, 55),
+          at('14,900', 622, 415, 115, 55),
+        ],
+      },
+    ],
+  };
+
+  assert.deepEqual(reconstructReceiptLines(result), [
+    'ALFAMART CABANG CONTOH',
+    'BON 0101-101-1911ABCD KASIR : ANI',
+    'otal Itei 2 14,90',
+    '14,900',
+    'erbal ian',
+  ]);
+});

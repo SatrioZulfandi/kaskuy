@@ -15,7 +15,9 @@ const PORT = 8081;
 const METRO = `http://127.0.0.1:${PORT}`;
 const APP_ID = 'com.anonymous.catatkeuangan';
 const POCO_X6 = /\b(?:23122PCD1G|POCO X6)\b/i;
-const SPLITS = { dev: 'development', final: 'final-holdout', validation: 'validation', confirmation: 'confirmation' };
+const ANDROID_EMULATOR = /^sdk_gphone64_x86_64(?:\s|$)/;
+const EMULATOR_HOST = '10.0.2.2';
+const SPLITS = { dev: 'development', final: 'final-holdout', validation: 'validation', confirmation: 'confirmation', extension: 'extension' };
 const COMMAND_TIMEOUT = 10_000;
 const RECEIPT_TIMEOUT = 90_000;
 
@@ -45,11 +47,13 @@ function loadManifest(split) {
   return { items, manifestSha256: sha256(bytes) };
 }
 
-async function findTarget() {
+async function findTarget(emulator) {
   const response = await fetch(`${METRO}/json/list`, { signal: AbortSignal.timeout(COMMAND_TIMEOUT) });
   assert.ok(response.ok, `Daftar target Metro gagal dimuat (${response.status}).`);
-  const targets = (await response.json()).filter((target) => target.appId === APP_ID && POCO_X6.test(target.deviceName));
-  assert.equal(targets.length, 1, 'Buka KASKUY di satu POCO X6 yang terhubung ke Metro port 8081.');
+  const devicePattern = emulator ? ANDROID_EMULATOR : POCO_X6;
+  const targets = (await response.json()).filter((target) => target.appId === APP_ID && devicePattern.test(target.deviceName));
+  const deviceLabel = emulator ? 'emulator Android x86_64' : 'POCO X6';
+  assert.equal(targets.length, 1, `Buka KASKUY di satu ${deviceLabel} yang terhubung ke Metro port 8081.`);
   const [target] = targets;
   const suppliedUrl = new URL(target.webSocketDebuggerUrl);
   assert.equal(suppliedUrl.pathname, '/inspector/debug', 'Alamat WebSocket Metro tidak dikenal.');
@@ -66,8 +70,9 @@ function assetUrl(host, runId, item) {
 }
 
 async function verifyMetroAssets(host, runId, items) {
+  const verificationHost = host === EMULATOR_HOST ? '127.0.0.1' : host;
   for (const item of items) {
-    const response = await fetch(assetUrl(host, runId, item), {
+    const response = await fetch(assetUrl(verificationHost, runId, item), {
       redirect: 'error', signal: AbortSignal.timeout(COMMAND_TIMEOUT),
     });
     assert.ok(response.ok, `Metro gagal menyajikan ${item.id} (${response.status}).`);
@@ -264,19 +269,20 @@ async function captureItem(inspector, runId, url, item) {
 async function main() {
   const { values } = parseArgs({ options: {
     split: { type: 'string' }, host: { type: 'string' }, output: { type: 'string' },
-    check: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
+    emulator: { type: 'boolean' }, check: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
   } });
   if (values.help) {
-    console.log('Penggunaan: node scripts/capture-ocr-layout.cjs --split dev|final|validation|confirmation --host IP_METRO [--output FOLDER] [--check]');
+    console.log('Penggunaan: node scripts/capture-ocr-layout.cjs --split dev|final|validation|confirmation|extension (--host IP_METRO | --emulator) [--output FOLDER] [--check]');
     return;
   }
-  const { split, host } = values;
-  if (!Object.hasOwn(SPLITS, split)) throw new Error('Pilih --split dev, final, validation, atau confirmation secara eksplisit.');
+  const { split, emulator } = values;
+  const host = values.host ?? (emulator ? EMULATOR_HOST : undefined);
+  if (!Object.hasOwn(SPLITS, split)) throw new Error('Pilih --split dev, final, validation, confirmation, atau extension secara eksplisit.');
   if (!host || !isIPv4(host) || !/^(?:10\.|192\.168\.|172\.(?:1[6-9]|2[0-9]|3[01])\.)/.test(host)) {
     throw new Error('Isi --host dengan alamat IPv4 Metro pada jaringan lokal HP.');
   }
   const { items, manifestSha256 } = loadManifest(split);
-  const target = await findTarget();
+  const target = await findTarget(emulator);
   const generatedId = `${split}-${Date.now()}-${randomBytes(6).toString('hex')}`;
   const output = path.resolve(values.output ?? path.join(ROOT, 'dataset', 'results', `layout-${generatedId}`));
   const infoFile = path.join(output, 'capture-info.json');
@@ -310,7 +316,8 @@ async function main() {
     if (!device.ready) throw new Error(device.error ?? 'Sesi sebelumnya hilang dari HP. Hasil yang tersimpan tetap tersedia.');
     if (!resume) {
       const metadata = { runId, split, manifestSha256, deviceId: target.id, deviceName: target.deviceName,
-        startedAt: new Date().toISOString(), transport: 'metro-lan-inspector', imageCount: items.size };
+        startedAt: new Date().toISOString(), transport: emulator ? 'metro-emulator-inspector' : 'metro-lan-inspector',
+        imageCount: items.size };
       fs.writeFileSync(infoFile, `${JSON.stringify(metadata, null, 2)}\n`, { flag: 'wx' });
     }
     const resultFd = fs.openSync(resultFile, 'a');

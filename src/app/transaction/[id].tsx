@@ -13,12 +13,14 @@ import {
   Text,
   View,
 } from 'react-native';
+import { ReceiptItemRow } from '../../components/scan/ReceiptItemRow';
 import { AmountDisplay } from '../../components/ui/AmountDisplay';
 import { Button } from '../../components/ui/Button';
 import { Icon } from '../../components/ui/Icon';
 import { LinearGradient } from '../../components/ui/LinearGradient';
-import { Radius, Typography, type ThemeColors } from '../../constants/theme';
+import { Radius, Spacing, Typography, type ThemeColors } from '../../constants/theme';
 import { useAppPreferences } from '../../contexts/AppPreferences';
+import { getReceiptItemsByScanId } from '../../db/repositories/scanResultRepo';
 import {
   deleteTransaction,
   getTransactionById,
@@ -26,7 +28,7 @@ import {
 import { formatReadableDate } from '../../lib/date';
 import { Haptics } from '../../lib/haptics';
 import { useTopInset } from '../../hooks/useTopInset';
-import type { TransactionWithDetails } from '../../types';
+import type { ReceiptItem, TransactionWithDetails } from '../../types';
 
 export default function TransactionDetailScreen() {
   const colors = useTheme();
@@ -35,6 +37,7 @@ export default function TransactionDetailScreen() {
   const topInset = useTopInset(12);
   const { id } = useLocalSearchParams<{ id: string }>();
   const [tx, setTx] = useState<TransactionWithDetails | null>(null);
+  const [receiptItems, setReceiptItems] = useState<ReceiptItem[] | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
@@ -55,7 +58,13 @@ export default function TransactionDetailScreen() {
           const item = Number.isSafeInteger(transactionId) && transactionId > 0
             ? await getTransactionById(transactionId)
             : null;
-          if (active) setTx(item);
+          const items = item?.scan_result_id
+            ? await getReceiptItemsByScanId(item.scan_result_id).catch(() => null)
+            : null;
+          if (active) {
+            setTx(item);
+            setReceiptItems(items);
+          }
         } catch {
           if (active) {
             setTx(null);
@@ -240,6 +249,21 @@ export default function TransactionDetailScreen() {
           ) : null}
         </View>
 
+        {tx.scan_result_id ? (
+          <View style={[styles.detailsCard, styles.receiptCard]}>
+            <Text accessibilityRole="header" style={styles.receiptTitle}>Rincian Barang</Text>
+            {receiptItems?.length ? receiptItems.map((item, index) => (
+              <View key={index} style={index > 0 && styles.receiptDivider}>
+                <ReceiptItemRow item={item} />
+              </View>
+            )) : (
+              <Text style={styles.receiptHint}>
+                {receiptItems === null ? 'Gagal memuat rincian barang.' : 'Rincian barang belum tersedia.'}
+              </Text>
+            )}
+          </View>
+        ) : null}
+
         {/* Delete action button */}
         <View style={styles.actionWrap}>
           <Button
@@ -395,6 +419,24 @@ const createStyles = (colors: ThemeColors, isDark: boolean) => StyleSheet.create
     color: colors.success,
     fontSize: 11,
     fontWeight: '600',
+  },
+  receiptCard: {
+    marginTop: Spacing.md,
+    paddingVertical: Spacing.md,
+  },
+  receiptTitle: {
+    ...Typography.title,
+    color: colors.text,
+    marginBottom: Spacing.xs,
+  },
+  receiptDivider: {
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: colors.border,
+  },
+  receiptHint: {
+    ...Typography.body,
+    color: colors.textSecondary,
+    paddingVertical: Spacing.sm,
   },
   actionWrap: {
     marginTop: 10,
